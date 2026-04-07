@@ -1,0 +1,23 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Runtime artifacts
+.boomstream-runs/
+.tmp/boomstream/
+
+# Local auth/session data
+cookies.txt
+*.cookies.txt
+
+# Legacy/local debug artifacts
+result.html
+boomstream.config.json
+boomstream.playlist.m3u8
+boomstream.chunklist.m3u8
+
+# Download/output artifacts
+*.mp4
+*.ts
+downloads/

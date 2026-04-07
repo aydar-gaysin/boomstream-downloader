@@ -5,6 +5,8 @@ import re
 import sys
 import json
 import time
+import shutil
+import subprocess
 import argparse
 from base64 import b64decode
 from lxml.html import fromstring
@@ -31,10 +33,88 @@ class App():
     def __init__(self):
         parser = argparse.ArgumentParser(description='boomstream.com downloader')
         parser.add_argument('--url', type=str, required=True)
-        parser.add_argument('--pin', type=str, required=True)
+        parser.add_argument('--pin', type=str, required=False)
         parser.add_argument('--use-cache', action='store_true', required=False)
         parser.add_argument('--resolution', type=str, required=False)
+        parser.add_argument('--cookie', type=str, required=False,
+                            help='Raw Cookie header value from browser session')
+        parser.add_argument('--cookies-file', type=str, required=False,
+                            help='Path to cookies.txt in Netscape format')
+        parser.add_argument('--referer', type=str, required=False,
+                            help='Optional Referer header for protected streams')
+        parser.add_argument('--http-retries', type=int, required=False, default=8,
+                            help='Retry count for transient HTTP errors (5xx/429)')
+        parser.add_argument('--http-timeout', type=int, required=False, default=30,
+                            help='HTTP timeout in seconds')
+        parser.add_argument('--runtime-dir', type=str, required=False, default='.boomstream-runs',
+                            help='Directory for temporary runtime artifacts')
+        parser.add_argument('--keep-artifacts', action='store_true', required=False,
+                            help='Keep runtime artifacts after successful run')
+        parser.add_argument('--output-dir', type=str, required=False, default='.',
+                            help='Directory for final MP4 output')
         self.args = parser.parse_args()
+        self.run_id = time.strftime("%Y%m%d-%H%M%S")
+        self.run_dir = os.path.join(self.args.runtime_dir, self.run_id)
+        self.chunks_dir = os.path.join(self.run_dir, 'chunks')
+        os.makedirs(self.chunks_dir, exist_ok=True)
+        self.output_dir = os.path.abspath(self.args.output_dir)
+        os.makedirs(self.output_dir, exist_ok=True)
+        self.path_html = os.path.join(self.run_dir, 'result.html')
+        self.path_config = os.path.join(self.run_dir, 'boomstream.config.json')
+        self.path_playlist = os.path.join(self.run_dir, 'boomstream.playlist.m3u8')
+        self.path_chunklist = os.path.join(self.run_dir, 'boomstream.chunklist.m3u8')
+        self.path_joined_ts = os.path.join(self.run_dir, 'video.ts')
+        self.http = requests.Session()
+        self.http.headers.update(headers)
+        if self.args.referer:
+            self.http.headers['referer'] = self.args.referer
+        self.load_auth()
+
+    def load_auth(self):
+        if self.args.cookie:
+            self.http.headers['cookie'] = self.args.cookie
+        if self.args.cookies_file:
+            if not os.path.exists(self.args.cookies_file):
+                raise Exception("Cookies file does not exist: %s" % self.args.cookies_file)
+            with open(self.args.cookies_file, 'rt') as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.startswith('#HttpOnly_'):
+                        line = line[len('#HttpOnly_'):]
+                    elif line.startswith('#'):
+                        continue
+                    parts = line.split('\t')
+                    if len(parts) < 7:
+                        continue
+                    domain, _, path, secure, expires, name, value = parts[:7]
+                    self.http.cookies.set(
+                        name=name,
+                        value=value,
+                        domain=domain,
+                        path=path,
+                        secure=(secure.upper() == 'TRUE')
+                    )
+
+    def http_get(self, url):
+        retries = max(1, int(self.args.http_retries))
+        timeout = max(1, int(self.args.http_timeout))
+        last_error = None
+        for attempt in range(1, retries + 1):
+            try:
+                r = self.http.get(url, timeout=timeout)
+                if r.status_code < 400:
+                    return r
+                # Retry only transient errors
+                if r.status_code not in (429, 500, 502, 503, 504):
+                    raise Exception("HTTP error %s for URL: %s" % (r.status_code, url))
+                last_error = "HTTP error %s for URL: %s" % (r.status_code, url)
+            except requests.RequestException as e:
+                last_error = str(e)
+            if attempt < retries:
+                time.sleep(min(10, attempt))
+        raise Exception(last_error if last_error else "HTTP error for URL: %s" % url)
 
     def get_token(self):
         if 'records' in self.config['mediaData'] and len(self.config['mediaData']['records']) > 0:
@@ -57,27 +137,29 @@ class App():
         html = fromstring(page)
         result = None
 
-        for script in html.xpath('//script[@type="text/javascript"]'):
-            m = re.search("window.boomstreamConfig = ({.*});$", script.text_content(), flags=re.M)
+        for script in html.xpath('//script'):
+            script_content = script.text_content()
+            m = re.search(r'window\.boomstreamConfig\s*=\s*({.*?});', script_content, flags=re.M | re.S)
             if m is not None:
                 result = json.loads(m.group(1))
 
         if result is None:
             raise Exception("Could not get boomstreamConfig from the main page")
 
-        with open('boomstream.config.json', 'wt') as f:
-            del result["translations"]
+        with open(self.path_config, 'wt') as f:
+            if "translations" in result:
+                del result["translations"]
             f.write(json.dumps(result, ensure_ascii=False, indent=4))
 
         return result
 
     def get_playlist(self, url):
-        if self.args.use_cache and os.path.exists('boomstream.playlist.m3u8'):
-            return open('boomstream.playlist.m3u8').read()
+        if self.args.use_cache and os.path.exists(self.path_playlist):
+            return open(self.path_playlist).read()
 
-        r = requests.get(url, headers=headers)
+        r = self.http_get(url)
 
-        with open('boomstream.playlist.m3u8', 'wt') as f:
+        with open(self.path_playlist, 'wt') as f:
             f.write(r.text)
 
         return r.text
@@ -132,12 +214,12 @@ class App():
         if url is None:
             raise Exception("Could not find chunklist in playlist data")
 
-        if self.args.use_cache and os.path.exists('boomstream.chunklist.m3u8'):
-            return open('boomstream.chunklist.m3u8').read()
+        if self.args.use_cache and os.path.exists(self.path_chunklist):
+            return open(self.path_chunklist).read()
 
-        r = requests.get(url, headers=headers)
+        r = self.http_get(url)
 
-        with open('boomstream.chunklist.m3u8', 'wt') as f:
+        with open(self.path_chunklist, 'wt') as f:
             f.write(r.text)
 
         return r.text
@@ -190,7 +272,7 @@ class App():
 
         print('key url = %s' % key_url)
 
-        r = requests.get(key_url, headers=headers)
+        r = self.http_get(key_url)
         key = r.text
         print("IV = %s" % iv)
         print("Key = %s" % key)
@@ -199,50 +281,79 @@ class App():
     def download_chunks(self, chunklist, iv, key):
         i = 0
 
-        if not os.path.exists(key):
-            os.mkdir(key)
-
         # Convert the key to format suitable for openssl command-line tool
         hex_key = ''.join(['%0.2x' % ord(c) for c in key])
 
         for line in chunklist.split('\n'):
             if not line.startswith('https://'):
                 continue
-            outf = os.path.join(key, "%0.5d" % i) + ".ts"
+            outf = os.path.join(self.chunks_dir, "%0.5d" % i) + ".ts"
             if os.path.exists(outf):
                 i += 1
                 print("Chunk #%s exists [%s]" % (i, outf))
                 continue
             print("Downloading chunk #%s" % i)
-            os.system('curl -s "%s" | openssl aes-128-cbc -K "%s" -iv "%s" -d > %s' % \
-                        (line, hex_key, iv, outf))
+            encrypted_chunk = self.http_get(line).content
+            result = subprocess.run(
+                ['openssl', 'aes-128-cbc', '-K', hex_key, '-iv', iv, '-d'],
+                input=encrypted_chunk,
+                capture_output=True
+            )
+            if result.returncode != 0:
+                raise Exception("Could not decrypt chunk #%s: %s" % (i, result.stderr.decode('utf-8')))
+            with open(outf, 'wb') as f:
+                f.write(result.stdout)
             i += 1
 
-    def merge_chunks(self, key):
+    def merge_chunks(self):
         """
         Merges all chunks into one file and encodes it to MP4
         """
         print("Merging chunks...")
-        os.system("cat %s/*.ts > %s.ts" % (key, key,))
+        chunk_files = sorted(i for i in os.listdir(self.chunks_dir) if i.endswith('.ts'))
+        with open(self.path_joined_ts, 'wb') as out_ts:
+            for chunk_name in chunk_files:
+                with open(os.path.join(self.chunks_dir, chunk_name), 'rb') as in_ts:
+                    shutil.copyfileobj(in_ts, out_ts)
         print("Encoding to MP4")
-        os.system('ffmpeg -i %s.ts -c copy "%s".mp4' % (key, self.get_title(),))
+        mp4_path = os.path.join(self.output_dir, '%s.mp4' % self.get_title())
+        result = subprocess.run(
+            ['ffmpeg', '-y', '-i', self.path_joined_ts, '-c', 'copy', mp4_path],
+            capture_output=True
+        )
+        if result.returncode != 0:
+            raise Exception("ffmpeg failed: %s" % result.stderr.decode('utf-8'))
+        print("Saved MP4: %s" % mp4_path)
+
+    def cleanup_artifacts(self):
+        if self.args.keep_artifacts:
+            print("Artifacts kept in: %s" % self.run_dir)
+            return
+        if os.path.exists(self.run_dir):
+            shutil.rmtree(self.run_dir)
+            print("Artifacts removed: %s" % self.run_dir)
 
     def get_title(self):
-        return self.config['entity']['title']
+        title = self.config['entity']['title']
+        # Make title safe for filesystem paths across platforms.
+        title = re.sub(r'[\\/:*?"<>|]', '_', title)
+        title = re.sub(r'\s+', ' ', title).strip()
+        return title if title else 'video'
 
     def run(self):
-        if self.args.use_cache and os.path.exists('result.html'):
-            page = open('result.html').read()
+        if self.args.use_cache and os.path.exists(self.path_html):
+            page = open(self.path_html).read()
         else:
-            r = requests.get(self.args.url, headers=headers)
+            r = self.http_get(self.args.url)
 
-            with open('result.html', 'wt') as f:
+            with open(self.path_html, 'wt') as f:
                 f.write(r.text)
 
             page = r.text
 
         self.config = self.get_boomstream_config(page)
-        if len(self.config['mediaData']['records']) == 0:
+        media_records = self.config.get('mediaData', {}).get('records')
+        if media_records is not None and len(media_records) == 0:
             print("Video record is not available. Probably, the live streaming" \
                   "has not finished yet. Please, try to download once the translation" \
                   "is finished." \
@@ -264,7 +375,10 @@ class App():
         print('X-MEDIA-READY: %s' % xmedia_ready)
         iv, key = self.get_aes_key(xmedia_ready)
         self.download_chunks(chunklist, iv, key)
-        self.merge_chunks(key)
+        self.merge_chunks()
+        if not self.args.keep_artifacts:
+            self.cleanup_artifacts()
+        return 0
 
 if __name__ == '__main__':
     app = App()
