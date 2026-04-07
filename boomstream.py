@@ -278,19 +278,24 @@ class App():
         print("Key = %s" % key)
         return iv, key
 
-    def download_chunks(self, chunklist, iv, key):
-        i = 0
-
+    def download_chunks(self, start_index, chunklist, iv, key):
+        i = start_index
+        
         # Convert the key to format suitable for openssl command-line tool
         hex_key = ''.join(['%0.2x' % ord(c) for c in key])
 
+        index = 0
         for line in chunklist.split('\n'):
             if not line.startswith('https://'):
                 continue
+            if (index < i):
+                index+=1
+                continue    
             outf = os.path.join(self.chunks_dir, "%0.5d" % i) + ".ts"
             if os.path.exists(outf):
                 i += 1
                 print("Chunk #%s exists [%s]" % (i, outf))
+                index+=1
                 continue
             print("Downloading chunk #%s" % i)
             encrypted_chunk = self.http_get(line).content
@@ -300,10 +305,14 @@ class App():
                 capture_output=True
             )
             if result.returncode != 0:
-                raise Exception("Could not decrypt chunk #%s: %s" % (i, result.stderr.decode('utf-8')))
+                print("Could not decrypt chunk #%s: %s" % (i, result.stderr.decode('utf-8')))
+                return i
             with open(outf, 'wb') as f:
                 f.write(result.stdout)
             i += 1
+            index+=1
+            
+        return -1
 
     def merge_chunks(self):
         """
@@ -340,7 +349,7 @@ class App():
         title = re.sub(r'\s+', ' ', title).strip()
         return title if title else 'video'
 
-    def run(self):
+    def download_video(self, start_index):
         if self.args.use_cache and os.path.exists(self.path_html):
             page = open(self.path_html).read()
         else:
@@ -374,7 +383,21 @@ class App():
 
         print('X-MEDIA-READY: %s' % xmedia_ready)
         iv, key = self.get_aes_key(xmedia_ready)
-        self.download_chunks(chunklist, iv, key)
+        download_res = self.download_chunks(start_index, chunklist, iv, key)
+        
+        if download_res >= 0:
+            print("Trying to rerun with start_index = #%s" % download_res)
+            return download_res
+        
+        return -1
+
+    def run(self):
+        
+        download_result = 0
+        
+        while download_result >= 0:
+            download_result = self.download_video(download_result)
+       
         self.merge_chunks()
         if not self.args.keep_artifacts:
             self.cleanup_artifacts()
